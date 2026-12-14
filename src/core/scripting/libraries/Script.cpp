@@ -3,15 +3,10 @@
 #include "core/scripting/LuaUtils.hpp"
 #include "core/util/Joaat.hpp"
 
+#include "game/pointers/Pointers.hpp"
+
 namespace YimMenu::Lua
 {
-	static bool IsCoroutine(lua_State* state)
-	{
-		bool result = lua_pushthread(state);
-		lua_pop(state, 1); 
-		return !result; // this is dumb af. Why do you need to push a value to the stack to figure out if you're in the main thread?
-	}
-
 	class Script : LuaLibrary
 	{
 		using LuaLibrary::LuaLibrary;
@@ -33,7 +28,7 @@ namespace YimMenu::Lua
 		{
 			auto& script = LuaScript::GetScript(state);
 
-			if (!IsCoroutine(state))
+			if (!script.IsInsideScriptCallback(state))
 			{
 				luaL_error(state, "Attempting to yield outside a script callback");
 			}
@@ -43,10 +38,30 @@ namespace YimMenu::Lua
 			return -1;
 		}
 
-		static int IsInsideCallback(lua_State* state)
+		static int IsInsideRenderCallback(lua_State* state)
 		{
-			lua_pushboolean(state, IsCoroutine(state));
+			lua_pushboolean(state, LuaScript::GetScript(state).IsInsideRenderCallback(state));
 			return 1;
+		}
+
+		static int IsInsideScriptCallback(lua_State* state)
+		{
+			lua_pushboolean(state, LuaScript::GetScript(state).IsInsideScriptCallback(state));
+			return 1;
+		}
+
+		static int RequireGameBuild(lua_State* state)
+		{
+			auto online_ver = CheckStringSafe(state, 1);
+			auto game_ver = lua_isnoneornil(state, 2) ? Pointers.GameVersion : CheckStringSafe(state, 2);
+
+			if (strcmp(online_ver, Pointers.OnlineVersion) != 0)
+				luaL_error(state, "Incompatible online version! Target version is %s, current version is %s", online_ver, Pointers.OnlineVersion);
+
+			if (strcmp(game_ver, Pointers.GameVersion) != 0)
+				luaL_error(state, "Incompatible game build! Target build is %s, current build is %s", game_ver, Pointers.GameVersion);
+
+			return 0;
 		}
 
 		virtual void Register(lua_State* state) override
@@ -54,7 +69,9 @@ namespace YimMenu::Lua
 			lua_newtable(state);
 			SetFunction(state, RunInCallback, "run_in_callback");
 			SetFunction(state, Yield, "yield");
-			SetFunction(state, IsInsideCallback, "is_inside_callback");
+			SetFunction(state, IsInsideRenderCallback, "is_inside_render_callback");
+			SetFunction(state, IsInsideScriptCallback, "is_inside_script_callback");
+			SetFunction(state, RequireGameBuild, "require_game_build");
 			lua_setglobal(state, "script");
 		}
 	};

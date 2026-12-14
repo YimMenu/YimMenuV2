@@ -3,13 +3,23 @@
 #include "core/scripting/LuaUtils.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <misc/cpp/imgui_stdlib.h>
 
+#include <cmath>
 #include <string>
 #include <vector>
 
 namespace YimMenu::Lua
 {
+	struct DrawListHandle
+	{
+		ImGuiContext* m_Context;
+		int m_Frame;
+		ImGuiID m_Window;
+		bool m_Foreground;
+	};
+
 	// Lua-facing ImGui binding. The class is intentionally named "ImGuiBind"
 	// to avoid a name clash with the global ::ImGui namespace; the table is
 	// still exposed to Lua under the global name "ImGui".
@@ -80,6 +90,188 @@ namespace YimMenu::Lua
 		static ImU32 PackColor(int r, int g, int b, int a)
 		{
 			return IM_COL32(r, g, b, a);
+		}
+
+		static ImGuiContext* GetRenderContext(lua_State* state)
+		{
+			auto* context = ImGui::GetCurrentContext();
+			if (!context || !context->WithinFrameScope)
+				luaL_error(state, "DrawList functions must be called during an ImGui render callback");
+			return context;
+		}
+
+		static int GetWindowDrawList(lua_State* state)
+		{
+			auto* context = GetRenderContext(state);
+			if (!context->CurrentWindow)
+				return luaL_error(state, "GetWindowDrawList requires an active ImGui window");
+			CreateObject<DrawListHandle>(state, DrawListHandle{context, context->FrameCount, context->CurrentWindow->ID, false});
+			return 1;
+		}
+
+		static int GetForegroundDrawList(lua_State* state)
+		{
+			auto* context = GetRenderContext(state);
+			CreateObject<DrawListHandle>(state, DrawListHandle{context, context->FrameCount, 0, true});
+			return 1;
+		}
+
+		static ImDrawList* GetDrawList(lua_State* state)
+		{
+			auto& handle = GetObject<DrawListHandle>(state, 1);
+			auto* context = GetRenderContext(state);
+			if (context != handle.m_Context || context->FrameCount != handle.m_Frame)
+				luaL_argerror(state, 1, "DrawList handle has expired; acquire a new handle for this frame");
+			if (handle.m_Foreground)
+				return ImGui::GetForegroundDrawList();
+			auto* window = ImGui::FindWindowByID(handle.m_Window);
+			if (!window)
+				luaL_argerror(state, 1, "DrawList window no longer exists");
+			return window->DrawList;
+		}
+
+		static int CheckColorComponent(lua_State* state, int index)
+		{
+			luaL_checktype(state, index, LUA_TNUMBER);
+			auto value = lua_tonumber(state, index);
+			if (!(value >= 0 && value <= 255) || value != static_cast<int>(value))
+				luaL_argerror(state, index, "color components must be integers from 0 to 255");
+			return static_cast<int>(value);
+		}
+
+		static ImU32 GetDrawColor(lua_State* state, int index)
+		{
+			const int r = CheckColorComponent(state, index);
+			const int g = CheckColorComponent(state, index + 1);
+			const int b = CheckColorComponent(state, index + 2);
+			const int a = CheckColorComponent(state, index + 3);
+			return PackColor(r, g, b, a);
+		}
+
+		static int DrawListAddText(lua_State* state)
+		{
+			auto* list = GetDrawList(state);
+			const float x = static_cast<float>(luaL_checknumber(state, 2));
+			const float y = static_cast<float>(luaL_checknumber(state, 3));
+			auto text = CheckStringSafe(state, 4);
+			auto color = GetDrawColor(state, 5);
+			const float size = static_cast<float>(luaL_optnumber(state, 9, ImGui::GetFontSize()));
+			luaL_argcheck(state, size > 0 && std::isfinite(size), 9, "font_size must be a positive finite number");
+			const float wrap_width = static_cast<float>(luaL_optnumber(state, 10, 0));
+			luaL_argcheck(state, wrap_width >= 0 && std::isfinite(wrap_width), 10, "wrap_width must be a non-negative finite number");
+			list->AddText(ImGui::GetFont(), size, ImVec2(x, y), color, text, nullptr, wrap_width);
+			return 0;
+		}
+
+		static int DrawListAddLine(lua_State* state)
+		{
+			auto* list = GetDrawList(state);
+			const float x1 = static_cast<float>(luaL_checknumber(state, 2));
+			const float y1 = static_cast<float>(luaL_checknumber(state, 3));
+			const float x2 = static_cast<float>(luaL_checknumber(state, 4));
+			const float y2 = static_cast<float>(luaL_checknumber(state, 5));
+			auto color = GetDrawColor(state, 6);
+			const float thickness = static_cast<float>(luaL_optnumber(state, 10, 1));
+			list->AddLine(ImVec2(x1, y1), ImVec2(x2, y2), color, thickness);
+			return 0;
+		}
+
+		static int DrawListAddRect(lua_State* state)
+		{
+			auto* list = GetDrawList(state);
+			const float x1 = static_cast<float>(luaL_checknumber(state, 2));
+			const float y1 = static_cast<float>(luaL_checknumber(state, 3));
+			const float x2 = static_cast<float>(luaL_checknumber(state, 4));
+			const float y2 = static_cast<float>(luaL_checknumber(state, 5));
+			auto color = GetDrawColor(state, 6);
+			const float rounding = static_cast<float>(luaL_optnumber(state, 10, 0));
+			const int flags = static_cast<int>(luaL_optinteger(state, 11, 0));
+			const float thickness = static_cast<float>(luaL_optnumber(state, 12, 1));
+			list->AddRect(ImVec2(x1, y1), ImVec2(x2, y2), color, rounding, flags, thickness);
+			return 0;
+		}
+
+		static int DrawListAddRectFilled(lua_State* state)
+		{
+			auto* list = GetDrawList(state);
+			const float x1 = static_cast<float>(luaL_checknumber(state, 2));
+			const float y1 = static_cast<float>(luaL_checknumber(state, 3));
+			const float x2 = static_cast<float>(luaL_checknumber(state, 4));
+			const float y2 = static_cast<float>(luaL_checknumber(state, 5));
+			auto color = GetDrawColor(state, 6);
+			const float rounding = static_cast<float>(luaL_optnumber(state, 10, 0));
+			const ImDrawFlags flags = static_cast<ImDrawFlags>(luaL_optinteger(state, 11, 0));
+			list->AddRectFilled(ImVec2(x1, y1), ImVec2(x2, y2), color, rounding, flags);
+			return 0;
+		}
+
+		static int DrawListAddRectFilledMultiColor(lua_State* state)
+		{
+			auto* list = GetDrawList(state);
+			const float x1 = static_cast<float>(luaL_checknumber(state, 2));
+			const float y1 = static_cast<float>(luaL_checknumber(state, 3));
+			const float x2 = static_cast<float>(luaL_checknumber(state, 4));
+			const float y2 = static_cast<float>(luaL_checknumber(state, 5));
+			const auto upperLeft = static_cast<ImU32>(luaL_checkinteger(state, 6));
+			const auto upperRight = static_cast<ImU32>(luaL_checkinteger(state, 7));
+			const auto bottomRight = static_cast<ImU32>(luaL_checkinteger(state, 8));
+			const auto bottomLeft = static_cast<ImU32>(luaL_checkinteger(state, 9));
+			list->AddRectFilledMultiColor(ImVec2(x1, y1), ImVec2(x2, y2), upperLeft, upperRight, bottomRight, bottomLeft);
+			return 0;
+		}
+
+		static int DrawListAddTriangle(lua_State* state)
+		{
+			auto* list = GetDrawList(state);
+			const float x1 = static_cast<float>(luaL_checknumber(state, 2));
+			const float y1 = static_cast<float>(luaL_checknumber(state, 3));
+			const float x2 = static_cast<float>(luaL_checknumber(state, 4));
+			const float y2 = static_cast<float>(luaL_checknumber(state, 5));
+			const float x3 = static_cast<float>(luaL_checknumber(state, 6));
+			const float y3 = static_cast<float>(luaL_checknumber(state, 7));
+			auto color = GetDrawColor(state, 8);
+			const float thickness = static_cast<float>(luaL_optnumber(state, 12, 1));
+			list->AddTriangle(ImVec2(x1, y1), ImVec2(x2, y2), ImVec2(x3, y3), color, thickness);
+			return 0;
+		}
+
+		static int DrawListAddTriangleFilled(lua_State* state)
+		{
+			auto* list = GetDrawList(state);
+			const float x1 = static_cast<float>(luaL_checknumber(state, 2));
+			const float y1 = static_cast<float>(luaL_checknumber(state, 3));
+			const float x2 = static_cast<float>(luaL_checknumber(state, 4));
+			const float y2 = static_cast<float>(luaL_checknumber(state, 5));
+			const float x3 = static_cast<float>(luaL_checknumber(state, 6));
+			const float y3 = static_cast<float>(luaL_checknumber(state, 7));
+			auto color = GetDrawColor(state, 8);
+			list->AddTriangleFilled(ImVec2(x1, y1), ImVec2(x2, y2), ImVec2(x3, y3), color);
+			return 0;
+		}
+
+		static int DrawListAddCircle(lua_State* state)
+		{
+			auto* list = GetDrawList(state);
+			const float x = static_cast<float>(luaL_checknumber(state, 2));
+			const float y = static_cast<float>(luaL_checknumber(state, 3));
+			const float radius = static_cast<float>(luaL_checknumber(state, 4));
+			auto color = GetDrawColor(state, 5);
+			const int segments = static_cast<int>(luaL_optinteger(state, 9, 0));
+			const float thickness = static_cast<float>(luaL_optnumber(state, 10, 1));
+			list->AddCircle(ImVec2(x, y), radius, color, segments, thickness);
+			return 0;
+		}
+
+		static int DrawListAddCircleFilled(lua_State* state)
+		{
+			auto* list = GetDrawList(state);
+			const float x = static_cast<float>(luaL_checknumber(state, 2));
+			const float y = static_cast<float>(luaL_checknumber(state, 3));
+			const float radius = static_cast<float>(luaL_checknumber(state, 4));
+			auto color = GetDrawColor(state, 5);
+			const int segments = static_cast<int>(luaL_optinteger(state, 9, 0));
+			list->AddCircleFilled(ImVec2(x, y), radius, color, segments);
+			return 0;
 		}
 
 		static int AddCircle(lua_State* state)
@@ -182,7 +374,11 @@ namespace YimMenu::Lua
 			int g            = (int)luaL_checkinteger(state, 5);
 			int b            = (int)luaL_checkinteger(state, 6);
 			int a            = (int)luaL_checkinteger(state, 7);
-			ImGui::GetWindowDrawList()->AddText(ImVec2(x, y), PackColor(r, g, b, a), text);
+			const float size = static_cast<float>(luaL_optnumber(state, 8, ImGui::GetFontSize()));
+			luaL_argcheck(state, size > 0 && std::isfinite(size), 8, "font_size must be a positive finite number");
+			const float wrap_width = static_cast<float>(luaL_optnumber(state, 9, 0));
+			luaL_argcheck(state, wrap_width >= 0 && std::isfinite(wrap_width), 9, "wrap_width must be a non-negative finite number");
+			ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), size, ImVec2(x, y), PackColor(r, g, b, a), text, nullptr, wrap_width);
 			return 0;
 		}
 
@@ -228,7 +424,10 @@ namespace YimMenu::Lua
 			const char* str_id = CheckStringSafe(state, 1);
 			int columns        = (int)luaL_checkinteger(state, 2);
 			int flags          = (int)luaL_optinteger(state, 3, 0);
-			lua_pushboolean(state, ImGui::BeginTable(str_id, columns, flags));
+			const float outer_size_x = static_cast<float>(luaL_optnumber(state, 4, 0));
+			const float outer_size_y = static_cast<float>(luaL_optnumber(state, 5, 0));
+			const float inner_width = static_cast<float>(luaL_optnumber(state, 6, 0));
+			lua_pushboolean(state, ImGui::BeginTable(str_id, columns, flags, ImVec2(outer_size_x, outer_size_y), inner_width));
 			return 1;
 		}
 
@@ -244,9 +443,11 @@ namespace YimMenu::Lua
 			return 0;
 		}
 
-		static int TableNextRow(lua_State*)
+		static int TableNextRow(lua_State* state)
 		{
-			ImGui::TableNextRow();
+			const ImGuiTableRowFlags flags = static_cast<ImGuiTableRowFlags>(luaL_optinteger(state, 1, ImGuiTableRowFlags_None));
+			const float min_row_height = static_cast<float>(luaL_optnumber(state, 2, 0));
+			ImGui::TableNextRow(flags, min_row_height);
 			return 0;
 		}
 
@@ -259,9 +460,11 @@ namespace YimMenu::Lua
 
 		static int TableSetupColumn(lua_State* state)
 		{
-			const char* str_id = CheckStringSafe(state, 1);
-			int flags          = (int)luaL_checkinteger(state, 2);
-			ImGui::TableSetupColumn(str_id, flags);
+			const char* label = CheckStringSafe(state, 1);
+			const ImGuiTableColumnFlags flags = static_cast<ImGuiTableColumnFlags>(luaL_optinteger(state, 2, ImGuiTableColumnFlags_None));
+			const float init_width_or_weight = static_cast<float>(luaL_optnumber(state, 3, 0));
+			const ImGuiID user_id = static_cast<ImGuiID>(luaL_optinteger(state, 4, 0));
+			ImGui::TableSetupColumn(label, flags, init_width_or_weight, user_id);
 			return 0;
 		}
 
@@ -956,35 +1159,31 @@ namespace YimMenu::Lua
 		// ID stack
 		// ----------------------------------------------------------------
 
-		// Overload: PushID(int) | PushID(str) | PushID(str_begin, str_end)
+		// Overload: PushID(int) | PushID(str)
 		static int PushID(lua_State* state)
 		{
-			int top = lua_gettop(state);
-			if (top >= 2 && lua_type(state, 1) == LUA_TSTRING && lua_type(state, 2) == LUA_TSTRING)
-			{
-				ImGui::PushID(lua_tostring(state, 1), lua_tostring(state, 2));
-			}
-			else if (lua_type(state, 1) == LUA_TSTRING)
+			if (lua_gettop(state) > 1)
+				return luaL_error(state, "ImGui.PushID expects one string or integer argument");
+
+			if (lua_type(state, 1) == LUA_TSTRING)
 			{
 				ImGui::PushID(lua_tostring(state, 1));
 			}
 			else
 			{
-				ImGui::PushID((int)luaL_checkinteger(state, 1));
+				ImGui::PushID(static_cast<int>(luaL_checkinteger(state, 1)));
 			}
 			return 0;
 		}
 
 		static int PopID(lua_State*) { ImGui::PopID(); return 0; }
 
-		// Overload: GetID(str) | GetID(str_begin, str_end)
 		static int GetID(lua_State* state)
 		{
-			ImGuiID id;
-			if (lua_gettop(state) >= 2)
-				id = ImGui::GetID(CheckStringSafe(state, 1), CheckStringSafe(state, 2));
-			else
-				id = ImGui::GetID(CheckStringSafe(state, 1));
+			if (lua_gettop(state) > 1)
+				return luaL_error(state, "ImGui.GetID expects one string argument");
+
+			ImGuiID id = ImGui::GetID(CheckStringSafe(state, 1));
 			lua_pushinteger(state, id);
 			return 1;
 		}
@@ -995,9 +1194,11 @@ namespace YimMenu::Lua
 
 		static int TextUnformatted(lua_State* state)
 		{
+			if (lua_gettop(state) > 1)
+				return luaL_error(state, "ImGui.TextUnformatted expects one string argument");
+
 			const char* text = CheckStringSafe(state, 1);
-			const char* end  = lua_isnoneornil(state, 2) ? nullptr : luaL_checkstring(state, 2);
-			ImGui::TextUnformatted(text, end);
+			ImGui::TextUnformatted(text);
 			return 0;
 		}
 
@@ -1070,7 +1271,8 @@ namespace YimMenu::Lua
 			const char* label = CheckStringSafe(state, 1);
 			float sx          = (float)luaL_checknumber(state, 2);
 			float sy          = (float)luaL_checknumber(state, 3);
-			lua_pushboolean(state, ImGui::InvisibleButton(label, ImVec2(sx, sy)));
+			const ImGuiButtonFlags flags = static_cast<ImGuiButtonFlags>(luaL_optinteger(state, 4, ImGuiButtonFlags_None));
+			lua_pushboolean(state, ImGui::InvisibleButton(label, ImVec2(sx, sy), flags));
 			return 1;
 		}
 
@@ -1183,8 +1385,8 @@ namespace YimMenu::Lua
 			float vmin        = (float)luaL_optnumber(state, 4, 0.0);
 			float vmax        = (float)luaL_optnumber(state, 5, 0.0);
 			const char* fmt   = lua_isnoneornil(state, 6) ? "%.3f" : luaL_checkstring(state, 6);
-			// `power` is deprecated in modern ImGui; flags are used instead. We accept and ignore it.
-			bool used = ImGui::DragFloat(label, &value, speed, vmin, vmax, fmt, 0);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 7, ImGuiSliderFlags_None));
+			bool used = ImGui::DragFloat(label, &value, speed, vmin, vmax, fmt, flags);
 			lua_pushnumber(state, value);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1200,10 +1402,11 @@ namespace YimMenu::Lua
 			float vmin      = (float)luaL_optnumber(state, 4, 0.0);
 			float vmax      = (float)luaL_optnumber(state, 5, 0.0);
 			const char* fmt = lua_isnoneornil(state, 6) ? "%.3f" : luaL_checkstring(state, 6);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 7, ImGuiSliderFlags_None));
 			bool used;
-			if constexpr (N == 2) used = ImGui::DragFloat2(label, v, speed, vmin, vmax, fmt, 0);
-			else if constexpr (N == 3) used = ImGui::DragFloat3(label, v, speed, vmin, vmax, fmt, 0);
-			else used = ImGui::DragFloat4(label, v, speed, vmin, vmax, fmt, 0);
+			if constexpr (N == 2) used = ImGui::DragFloat2(label, v, speed, vmin, vmax, fmt, flags);
+			else if constexpr (N == 3) used = ImGui::DragFloat3(label, v, speed, vmin, vmax, fmt, flags);
+			else used = ImGui::DragFloat4(label, v, speed, vmin, vmax, fmt, flags);
 			PushFloatArray(state, v, N);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1221,7 +1424,8 @@ namespace YimMenu::Lua
 			int vmin          = (int)luaL_optinteger(state, 4, 0);
 			int vmax          = (int)luaL_optinteger(state, 5, 0);
 			const char* fmt   = lua_isnoneornil(state, 6) ? "%d" : luaL_checkstring(state, 6);
-			bool used = ImGui::DragInt(label, &value, speed, vmin, vmax, fmt, 0);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 7, ImGuiSliderFlags_None));
+			bool used = ImGui::DragInt(label, &value, speed, vmin, vmax, fmt, flags);
 			lua_pushinteger(state, value);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1237,10 +1441,11 @@ namespace YimMenu::Lua
 			int vmin        = (int)luaL_optinteger(state, 4, 0);
 			int vmax        = (int)luaL_optinteger(state, 5, 0);
 			const char* fmt = lua_isnoneornil(state, 6) ? "%d" : luaL_checkstring(state, 6);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 7, ImGuiSliderFlags_None));
 			bool used;
-			if constexpr (N == 2) used = ImGui::DragInt2(label, v, speed, vmin, vmax, fmt, 0);
-			else if constexpr (N == 3) used = ImGui::DragInt3(label, v, speed, vmin, vmax, fmt, 0);
-			else used = ImGui::DragInt4(label, v, speed, vmin, vmax, fmt, 0);
+			if constexpr (N == 2) used = ImGui::DragInt2(label, v, speed, vmin, vmax, fmt, flags);
+			else if constexpr (N == 3) used = ImGui::DragInt3(label, v, speed, vmin, vmax, fmt, flags);
+			else used = ImGui::DragInt4(label, v, speed, vmin, vmax, fmt, flags);
 			PushIntArray(state, v, N);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1261,7 +1466,8 @@ namespace YimMenu::Lua
 			float vmin        = (float)luaL_checknumber(state, 3);
 			float vmax        = (float)luaL_checknumber(state, 4);
 			const char* fmt   = lua_isnoneornil(state, 5) ? "%.3f" : luaL_checkstring(state, 5);
-			bool used         = ImGui::SliderFloat(label, &value, vmin, vmax, fmt, 0);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 6, ImGuiSliderFlags_None));
+			bool used         = ImGui::SliderFloat(label, &value, vmin, vmax, fmt, flags);
 			lua_pushnumber(state, value);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1276,10 +1482,11 @@ namespace YimMenu::Lua
 			float vmin      = (float)luaL_checknumber(state, 3);
 			float vmax      = (float)luaL_checknumber(state, 4);
 			const char* fmt = lua_isnoneornil(state, 5) ? "%.3f" : luaL_checkstring(state, 5);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 6, ImGuiSliderFlags_None));
 			bool used;
-			if constexpr (N == 2) used = ImGui::SliderFloat2(label, v, vmin, vmax, fmt, 0);
-			else if constexpr (N == 3) used = ImGui::SliderFloat3(label, v, vmin, vmax, fmt, 0);
-			else used = ImGui::SliderFloat4(label, v, vmin, vmax, fmt, 0);
+			if constexpr (N == 2) used = ImGui::SliderFloat2(label, v, vmin, vmax, fmt, flags);
+			else if constexpr (N == 3) used = ImGui::SliderFloat3(label, v, vmin, vmax, fmt, flags);
+			else used = ImGui::SliderFloat4(label, v, vmin, vmax, fmt, flags);
 			PushFloatArray(state, v, N);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1296,7 +1503,8 @@ namespace YimMenu::Lua
 			float vmin        = (float)luaL_optnumber(state, 3, -360.0);
 			float vmax        = (float)luaL_optnumber(state, 4, 360.0);
 			const char* fmt   = lua_isnoneornil(state, 5) ? "%.0f deg" : luaL_checkstring(state, 5);
-			bool used         = ImGui::SliderAngle(label, &v_rad, vmin, vmax, fmt, 0);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 6, ImGuiSliderFlags_None));
+			bool used         = ImGui::SliderAngle(label, &v_rad, vmin, vmax, fmt, flags);
 			lua_pushnumber(state, v_rad);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1309,7 +1517,8 @@ namespace YimMenu::Lua
 			int vmin          = (int)luaL_checkinteger(state, 3);
 			int vmax          = (int)luaL_checkinteger(state, 4);
 			const char* fmt   = lua_isnoneornil(state, 5) ? "%d" : luaL_checkstring(state, 5);
-			bool used         = ImGui::SliderInt(label, &value, vmin, vmax, fmt, 0);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 6, ImGuiSliderFlags_None));
+			bool used         = ImGui::SliderInt(label, &value, vmin, vmax, fmt, flags);
 			lua_pushinteger(state, value);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1324,10 +1533,11 @@ namespace YimMenu::Lua
 			int vmin        = (int)luaL_checkinteger(state, 3);
 			int vmax        = (int)luaL_checkinteger(state, 4);
 			const char* fmt = lua_isnoneornil(state, 5) ? "%d" : luaL_checkstring(state, 5);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 6, ImGuiSliderFlags_None));
 			bool used;
-			if constexpr (N == 2) used = ImGui::SliderInt2(label, v, vmin, vmax, fmt, 0);
-			else if constexpr (N == 3) used = ImGui::SliderInt3(label, v, vmin, vmax, fmt, 0);
-			else used = ImGui::SliderInt4(label, v, vmin, vmax, fmt, 0);
+			if constexpr (N == 2) used = ImGui::SliderInt2(label, v, vmin, vmax, fmt, flags);
+			else if constexpr (N == 3) used = ImGui::SliderInt3(label, v, vmin, vmax, fmt, flags);
+			else used = ImGui::SliderInt4(label, v, vmin, vmax, fmt, flags);
 			PushIntArray(state, v, N);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1346,7 +1556,8 @@ namespace YimMenu::Lua
 			float vmin        = (float)luaL_checknumber(state, 5);
 			float vmax        = (float)luaL_checknumber(state, 6);
 			const char* fmt   = lua_isnoneornil(state, 7) ? "%.3f" : luaL_checkstring(state, 7);
-			bool used = ImGui::VSliderFloat(label, ImVec2(sx, sy), &value, vmin, vmax, fmt, 0);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 8, ImGuiSliderFlags_None));
+			bool used = ImGui::VSliderFloat(label, ImVec2(sx, sy), &value, vmin, vmax, fmt, flags);
 			lua_pushnumber(state, value);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1361,7 +1572,8 @@ namespace YimMenu::Lua
 			int vmin          = (int)luaL_checkinteger(state, 5);
 			int vmax          = (int)luaL_checkinteger(state, 6);
 			const char* fmt   = lua_isnoneornil(state, 7) ? "%d" : luaL_checkstring(state, 7);
-			bool used = ImGui::VSliderInt(label, ImVec2(sx, sy), &value, vmin, vmax, fmt, 0);
+			const ImGuiSliderFlags flags = static_cast<ImGuiSliderFlags>(luaL_optinteger(state, 8, ImGuiSliderFlags_None));
+			bool used = ImGui::VSliderInt(label, ImVec2(sx, sy), &value, vmin, vmax, fmt, flags);
 			lua_pushinteger(state, value);
 			lua_pushboolean(state, used);
 			return 2;
@@ -1535,7 +1747,14 @@ namespace YimMenu::Lua
 			float c[4];
 			ReadFloatArray(state, 2, c, 4);
 			int flags = (int)luaL_optinteger(state, 3, 0);
-			bool used = ImGui::ColorPicker4(label, c, flags);
+			float reference_color[4];
+			const float* reference = nullptr;
+			if (!lua_isnoneornil(state, 4))
+			{
+				ReadFloatArray(state, 4, reference_color, 4);
+				reference = reference_color;
+			}
+			bool used = ImGui::ColorPicker4(label, c, flags, reference);
 			PushFloatArray(state, c, 4);
 			lua_pushboolean(state, used);
 			return 2;
@@ -2108,11 +2327,13 @@ namespace YimMenu::Lua
 
 		static int CalcTextSize(lua_State* state)
 		{
+			if (lua_gettop(state) > 3)
+				return luaL_error(state, "ImGui.CalcTextSize expects text, optional hide_text_after_double_hash and optional wrap_width");
+
 			const char* text   = CheckStringSafe(state, 1);
-			const char* tend   = lua_isnoneornil(state, 2) ? nullptr : luaL_checkstring(state, 2);
-			bool hide_after_dh = lua_isnoneornil(state, 3) ? false : lua_toboolean(state, 3);
-			float wrap         = (float)luaL_optnumber(state, 4, -1.0);
-			ImVec2 sz = ImGui::CalcTextSize(text, tend, hide_after_dh, wrap);
+			bool hide_after_dh = lua_isnoneornil(state, 2) ? false : CheckBooleanSafe(state, 2);
+			float wrap         = static_cast<float>(luaL_optnumber(state, 3, -1.0));
+			ImVec2 sz = ImGui::CalcTextSize(text, nullptr, hide_after_dh, wrap);
 			lua_pushnumber(state, sz.x);
 			lua_pushnumber(state, sz.y);
 			return 2;
@@ -2289,7 +2510,23 @@ namespace YimMenu::Lua
 
 		virtual void Register(lua_State* state) override
 		{
+			luaL_newmetatable(state, "DrawList");
 			lua_newtable(state);
+			SetFunction(state, DrawListAddText, "AddText");
+			SetFunction(state, DrawListAddLine, "AddLine");
+			SetFunction(state, DrawListAddRect, "AddRect");
+			SetFunction(state, DrawListAddRectFilled, "AddRectFilled");
+			SetFunction(state, DrawListAddRectFilledMultiColor, "AddRectFilledMultiColor");
+			SetFunction(state, DrawListAddTriangle, "AddTriangle");
+			SetFunction(state, DrawListAddTriangleFilled, "AddTriangleFilled");
+			SetFunction(state, DrawListAddCircle, "AddCircle");
+			SetFunction(state, DrawListAddCircleFilled, "AddCircleFilled");
+			lua_setfield(state, -2, "__index");
+			Metatable<DrawListHandle>::Register(state);
+
+			lua_newtable(state);
+			SetFunction(state, GetWindowDrawList, "GetWindowDrawList");
+			SetFunction(state, GetForegroundDrawList, "GetForegroundDrawList");
 
 			// Internal / drawing
 			SetFunction(state, AddCircle, "AddCircle");
@@ -2627,242 +2864,693 @@ namespace YimMenu::Lua
 
 			lua_setglobal(state, "ImGui");
 
-			static const EnumEntry windowFlags[] = {
-				{"None", 0}, {"NoTitleBar", 1}, {"NoResize", 2}, {"NoMove", 4},
-				{"NoScrollbar", 8}, {"NoScrollWithMouse", 16}, {"NoCollapse", 32},
-				{"AlwaysAutoResize", 64}, {"NoBackground", 128}, {"NoSavedSettings", 256},
-				{"NoMouseInputs", 512}, {"MenuBar", 1024}, {"HorizontalScrollbar", 2048},
-				{"NoFocusOnAppearing", 4096}, {"NoBringToFrontOnFocus", 8192},
-				{"AlwaysVerticalScrollbar", 16384}, {"AlwaysHorizontalScrollbar", 32768},
-				{"NoNavInputs", 65536}, {"NoNavFocus", 131072}, {"UnsavedDocument", 262144},
-				{"NoNav", 196608}, {"NoDecoration", 43}, {"NoInputs", 197120},
-				{"ChildWindow", 16777216}, {"Tooltip", 33554432}, {"Popup", 67108864},
-				{"Modal", 134217728}, {"ChildMenu", 268435456}, {"NavFlattened", 536870912}
-			};
-			RegisterEnum(state, "ImGuiWindowFlags", windowFlags, std::size(windowFlags));
+			static constexpr auto windowFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiWindowFlags_None},
+			    {"NoTitleBar", ImGuiWindowFlags_NoTitleBar},
+			    {"NoResize", ImGuiWindowFlags_NoResize},
+			    {"NoMove", ImGuiWindowFlags_NoMove},
+			    {"NoScrollbar", ImGuiWindowFlags_NoScrollbar},
+			    {"NoScrollWithMouse", ImGuiWindowFlags_NoScrollWithMouse},
+			    {"NoCollapse", ImGuiWindowFlags_NoCollapse},
+			    {"AlwaysAutoResize", ImGuiWindowFlags_AlwaysAutoResize},
+			    {"NoBackground", ImGuiWindowFlags_NoBackground},
+			    {"NoSavedSettings", ImGuiWindowFlags_NoSavedSettings},
+			    {"NoMouseInputs", ImGuiWindowFlags_NoMouseInputs},
+			    {"MenuBar", ImGuiWindowFlags_MenuBar},
+			    {"HorizontalScrollbar", ImGuiWindowFlags_HorizontalScrollbar},
+			    {"NoFocusOnAppearing", ImGuiWindowFlags_NoFocusOnAppearing},
+			    {"NoBringToFrontOnFocus", ImGuiWindowFlags_NoBringToFrontOnFocus},
+			    {"AlwaysVerticalScrollbar", ImGuiWindowFlags_AlwaysVerticalScrollbar},
+			    {"AlwaysHorizontalScrollbar", ImGuiWindowFlags_AlwaysHorizontalScrollbar},
+			    {"NoNavInputs", ImGuiWindowFlags_NoNavInputs},
+			    {"NoNavFocus", ImGuiWindowFlags_NoNavFocus},
+			    {"UnsavedDocument", ImGuiWindowFlags_UnsavedDocument},
+			    {"NoNav", ImGuiWindowFlags_NoNav},
+			    {"NoDecoration", ImGuiWindowFlags_NoDecoration},
+			    {"NoInputs", ImGuiWindowFlags_NoInputs},
+			    {"ChildWindow", ImGuiWindowFlags_ChildWindow},
+			    {"Tooltip", ImGuiWindowFlags_Tooltip},
+			    {"Popup", ImGuiWindowFlags_Popup},
+			    {"Modal", ImGuiWindowFlags_Modal},
+			    {"ChildMenu", ImGuiWindowFlags_ChildMenu},
+			    {"NavFlattened", ImGuiWindowFlags_NavFlattened},
+			    {"AlwaysUseWindowPadding", ImGuiWindowFlags_AlwaysUseWindowPadding},
+			});
+			RegisterEnum(state, "ImGuiWindowFlags", windowFlags.data(), windowFlags.size());
 
-			static const EnumEntry childFlags[] = {
-				{"None", 0}, {"Borders", 1}, {"Border", 1},
-				{"AlwaysUseWindowPadding", 2}, {"ResizeX", 4},
-				{"ResizeY", 8}, {"AutoResizeX", 16},
-				{"AutoResizeY", 32}, {"AlwaysAutoResize", 64},
-				{"FrameStyle", 128}, {"NavFlattened", 256}
-			};
-			RegisterEnum(state, "ImGuiChildFlags", childFlags, std::size(childFlags));
+			static constexpr auto childFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiChildFlags_None},
+			    {"Borders", ImGuiChildFlags_Borders},
+			    {"AlwaysUseWindowPadding", ImGuiChildFlags_AlwaysUseWindowPadding},
+			    {"ResizeX", ImGuiChildFlags_ResizeX},
+			    {"ResizeY", ImGuiChildFlags_ResizeY},
+			    {"AutoResizeX", ImGuiChildFlags_AutoResizeX},
+			    {"AutoResizeY", ImGuiChildFlags_AutoResizeY},
+			    {"AlwaysAutoResize", ImGuiChildFlags_AlwaysAutoResize},
+			    {"FrameStyle", ImGuiChildFlags_FrameStyle},
+			    {"NavFlattened", ImGuiChildFlags_NavFlattened},
+			    {"Border", ImGuiChildFlags_Border},
+			});
+			RegisterEnum(state, "ImGuiChildFlags", childFlags.data(), childFlags.size());
 
-			static const EnumEntry mouseCursor[] = {
-				{"None", -1}, {"Arrow", 0}, {"TextInput", 1}, {"ResizeAll", 2},
-				{"ResizeNS", 3}, {"ResizeEW", 4}, {"ResizeNESW", 5}, {"ResizeNWSE", 6},
-				{"Hand", 7}, {"Wait", 8}, {"Progress", 9}, {"NotAllowed", 10}, {"COUNT", 11}
-			};
-			RegisterEnum(state, "ImGuiMouseCursor", mouseCursor, std::size(mouseCursor));
+			static constexpr auto mouseCursor = std::to_array<EnumEntry>({
+			    {"None", ImGuiMouseCursor_None},
+			    {"Arrow", ImGuiMouseCursor_Arrow},
+			    {"TextInput", ImGuiMouseCursor_TextInput},
+			    {"ResizeAll", ImGuiMouseCursor_ResizeAll},
+			    {"ResizeNS", ImGuiMouseCursor_ResizeNS},
+			    {"ResizeEW", ImGuiMouseCursor_ResizeEW},
+			    {"ResizeNESW", ImGuiMouseCursor_ResizeNESW},
+			    {"ResizeNWSE", ImGuiMouseCursor_ResizeNWSE},
+			    {"Hand", ImGuiMouseCursor_Hand},
+			    {"Wait", ImGuiMouseCursor_Wait},
+			    {"Progress", ImGuiMouseCursor_Progress},
+			    {"NotAllowed", ImGuiMouseCursor_NotAllowed},
+			    {"COUNT", ImGuiMouseCursor_COUNT},
+			});
+			RegisterEnum(state, "ImGuiMouseCursor", mouseCursor.data(), mouseCursor.size());
 
-			static const EnumEntry mouseButton[] = {
-				{"ImGuiMouseButton_COUNT", 5}, {"ImGuiMouseButton_Left", 0},
-				{"ImGuiMouseButton_Middle", 2}, {"ImGuiMouseButton_Right", 1}
-			};
-			RegisterEnum(state, "ImGuiMouseButton", mouseButton, std::size(mouseButton));
+			static constexpr auto mouseButton = std::to_array<EnumEntry>({
+			    {"Left", ImGuiMouseButton_Left},
+			    {"Right", ImGuiMouseButton_Right},
+			    {"Middle", ImGuiMouseButton_Middle},
+			    {"COUNT", ImGuiMouseButton_COUNT},
+			    {"ImGuiMouseButton_COUNT", ImGuiMouseButton_COUNT},
+			    {"ImGuiMouseButton_Left", ImGuiMouseButton_Left},
+			    {"ImGuiMouseButton_Middle", ImGuiMouseButton_Middle},
+			    {"ImGuiMouseButton_Right", ImGuiMouseButton_Right},
+			});
+			RegisterEnum(state, "ImGuiMouseButton", mouseButton.data(), mouseButton.size());
 
-			static const EnumEntry imKey[] = {
-				{"A", 546}, {"Backspace", 523}, {"C", 548}, {"COUNT", 645},
-				{"Delete", 522}, {"DownArrow", 516}, {"End", 520}, {"Enter", 525},
-				{"Escape", 526}, {"Home", 519}, {"Insert", 521}, {"KeyPadEnter", 615},
-				{"LeftArrow", 513}, {"PageDown", 518}, {"PageUp", 517}, {"RightArrow", 514},
-				{"Space", 524}, {"Tab", 512}, {"UpArrow", 515}, {"V", 567},
-				{"X", 569}, {"Y", 570}, {"Z", 571}
-			};
-			RegisterEnum(state, "ImGuiKey", imKey, std::size(imKey));
+			static constexpr auto imKey = std::to_array<EnumEntry>({
+			    {"None", ImGuiKey_None},
+			    {"NamedKey_BEGIN", ImGuiKey_NamedKey_BEGIN},
+			    {"Tab", ImGuiKey_Tab},
+			    {"LeftArrow", ImGuiKey_LeftArrow},
+			    {"RightArrow", ImGuiKey_RightArrow},
+			    {"UpArrow", ImGuiKey_UpArrow},
+			    {"DownArrow", ImGuiKey_DownArrow},
+			    {"PageUp", ImGuiKey_PageUp},
+			    {"PageDown", ImGuiKey_PageDown},
+			    {"Home", ImGuiKey_Home},
+			    {"End", ImGuiKey_End},
+			    {"Insert", ImGuiKey_Insert},
+			    {"Delete", ImGuiKey_Delete},
+			    {"Backspace", ImGuiKey_Backspace},
+			    {"Space", ImGuiKey_Space},
+			    {"Enter", ImGuiKey_Enter},
+			    {"Escape", ImGuiKey_Escape},
+			    {"LeftCtrl", ImGuiKey_LeftCtrl},
+			    {"LeftShift", ImGuiKey_LeftShift},
+			    {"LeftAlt", ImGuiKey_LeftAlt},
+			    {"LeftSuper", ImGuiKey_LeftSuper},
+			    {"RightCtrl", ImGuiKey_RightCtrl},
+			    {"RightShift", ImGuiKey_RightShift},
+			    {"RightAlt", ImGuiKey_RightAlt},
+			    {"RightSuper", ImGuiKey_RightSuper},
+			    {"Menu", ImGuiKey_Menu},
+			    {"0", ImGuiKey_0},
+			    {"1", ImGuiKey_1},
+			    {"2", ImGuiKey_2},
+			    {"3", ImGuiKey_3},
+			    {"4", ImGuiKey_4},
+			    {"5", ImGuiKey_5},
+			    {"6", ImGuiKey_6},
+			    {"7", ImGuiKey_7},
+			    {"8", ImGuiKey_8},
+			    {"9", ImGuiKey_9},
+			    {"A", ImGuiKey_A},
+			    {"B", ImGuiKey_B},
+			    {"C", ImGuiKey_C},
+			    {"D", ImGuiKey_D},
+			    {"E", ImGuiKey_E},
+			    {"F", ImGuiKey_F},
+			    {"G", ImGuiKey_G},
+			    {"H", ImGuiKey_H},
+			    {"I", ImGuiKey_I},
+			    {"J", ImGuiKey_J},
+			    {"K", ImGuiKey_K},
+			    {"L", ImGuiKey_L},
+			    {"M", ImGuiKey_M},
+			    {"N", ImGuiKey_N},
+			    {"O", ImGuiKey_O},
+			    {"P", ImGuiKey_P},
+			    {"Q", ImGuiKey_Q},
+			    {"R", ImGuiKey_R},
+			    {"S", ImGuiKey_S},
+			    {"T", ImGuiKey_T},
+			    {"U", ImGuiKey_U},
+			    {"V", ImGuiKey_V},
+			    {"W", ImGuiKey_W},
+			    {"X", ImGuiKey_X},
+			    {"Y", ImGuiKey_Y},
+			    {"Z", ImGuiKey_Z},
+			    {"F1", ImGuiKey_F1},
+			    {"F2", ImGuiKey_F2},
+			    {"F3", ImGuiKey_F3},
+			    {"F4", ImGuiKey_F4},
+			    {"F5", ImGuiKey_F5},
+			    {"F6", ImGuiKey_F6},
+			    {"F7", ImGuiKey_F7},
+			    {"F8", ImGuiKey_F8},
+			    {"F9", ImGuiKey_F9},
+			    {"F10", ImGuiKey_F10},
+			    {"F11", ImGuiKey_F11},
+			    {"F12", ImGuiKey_F12},
+			    {"F13", ImGuiKey_F13},
+			    {"F14", ImGuiKey_F14},
+			    {"F15", ImGuiKey_F15},
+			    {"F16", ImGuiKey_F16},
+			    {"F17", ImGuiKey_F17},
+			    {"F18", ImGuiKey_F18},
+			    {"F19", ImGuiKey_F19},
+			    {"F20", ImGuiKey_F20},
+			    {"F21", ImGuiKey_F21},
+			    {"F22", ImGuiKey_F22},
+			    {"F23", ImGuiKey_F23},
+			    {"F24", ImGuiKey_F24},
+			    {"Apostrophe", ImGuiKey_Apostrophe},
+			    {"Comma", ImGuiKey_Comma},
+			    {"Minus", ImGuiKey_Minus},
+			    {"Period", ImGuiKey_Period},
+			    {"Slash", ImGuiKey_Slash},
+			    {"Semicolon", ImGuiKey_Semicolon},
+			    {"Equal", ImGuiKey_Equal},
+			    {"LeftBracket", ImGuiKey_LeftBracket},
+			    {"Backslash", ImGuiKey_Backslash},
+			    {"RightBracket", ImGuiKey_RightBracket},
+			    {"GraveAccent", ImGuiKey_GraveAccent},
+			    {"CapsLock", ImGuiKey_CapsLock},
+			    {"ScrollLock", ImGuiKey_ScrollLock},
+			    {"NumLock", ImGuiKey_NumLock},
+			    {"PrintScreen", ImGuiKey_PrintScreen},
+			    {"Pause", ImGuiKey_Pause},
+			    {"Keypad0", ImGuiKey_Keypad0},
+			    {"Keypad1", ImGuiKey_Keypad1},
+			    {"Keypad2", ImGuiKey_Keypad2},
+			    {"Keypad3", ImGuiKey_Keypad3},
+			    {"Keypad4", ImGuiKey_Keypad4},
+			    {"Keypad5", ImGuiKey_Keypad5},
+			    {"Keypad6", ImGuiKey_Keypad6},
+			    {"Keypad7", ImGuiKey_Keypad7},
+			    {"Keypad8", ImGuiKey_Keypad8},
+			    {"Keypad9", ImGuiKey_Keypad9},
+			    {"KeypadDecimal", ImGuiKey_KeypadDecimal},
+			    {"KeypadDivide", ImGuiKey_KeypadDivide},
+			    {"KeypadMultiply", ImGuiKey_KeypadMultiply},
+			    {"KeypadSubtract", ImGuiKey_KeypadSubtract},
+			    {"KeypadAdd", ImGuiKey_KeypadAdd},
+			    {"KeypadEnter", ImGuiKey_KeypadEnter},
+			    {"KeypadEqual", ImGuiKey_KeypadEqual},
+			    {"AppBack", ImGuiKey_AppBack},
+			    {"AppForward", ImGuiKey_AppForward},
+			    {"Oem102", ImGuiKey_Oem102},
+			    {"GamepadStart", ImGuiKey_GamepadStart},
+			    {"GamepadBack", ImGuiKey_GamepadBack},
+			    {"GamepadFaceLeft", ImGuiKey_GamepadFaceLeft},
+			    {"GamepadFaceRight", ImGuiKey_GamepadFaceRight},
+			    {"GamepadFaceUp", ImGuiKey_GamepadFaceUp},
+			    {"GamepadFaceDown", ImGuiKey_GamepadFaceDown},
+			    {"GamepadDpadLeft", ImGuiKey_GamepadDpadLeft},
+			    {"GamepadDpadRight", ImGuiKey_GamepadDpadRight},
+			    {"GamepadDpadUp", ImGuiKey_GamepadDpadUp},
+			    {"GamepadDpadDown", ImGuiKey_GamepadDpadDown},
+			    {"GamepadL1", ImGuiKey_GamepadL1},
+			    {"GamepadR1", ImGuiKey_GamepadR1},
+			    {"GamepadL2", ImGuiKey_GamepadL2},
+			    {"GamepadR2", ImGuiKey_GamepadR2},
+			    {"GamepadL3", ImGuiKey_GamepadL3},
+			    {"GamepadR3", ImGuiKey_GamepadR3},
+			    {"GamepadLStickLeft", ImGuiKey_GamepadLStickLeft},
+			    {"GamepadLStickRight", ImGuiKey_GamepadLStickRight},
+			    {"GamepadLStickUp", ImGuiKey_GamepadLStickUp},
+			    {"GamepadLStickDown", ImGuiKey_GamepadLStickDown},
+			    {"GamepadRStickLeft", ImGuiKey_GamepadRStickLeft},
+			    {"GamepadRStickRight", ImGuiKey_GamepadRStickRight},
+			    {"GamepadRStickUp", ImGuiKey_GamepadRStickUp},
+			    {"GamepadRStickDown", ImGuiKey_GamepadRStickDown},
+			    {"MouseLeft", ImGuiKey_MouseLeft},
+			    {"MouseRight", ImGuiKey_MouseRight},
+			    {"MouseMiddle", ImGuiKey_MouseMiddle},
+			    {"MouseX1", ImGuiKey_MouseX1},
+			    {"MouseX2", ImGuiKey_MouseX2},
+			    {"MouseWheelX", ImGuiKey_MouseWheelX},
+			    {"MouseWheelY", ImGuiKey_MouseWheelY},
+			    {"ReservedForModCtrl", ImGuiKey_ReservedForModCtrl},
+			    {"ReservedForModShift", ImGuiKey_ReservedForModShift},
+			    {"ReservedForModAlt", ImGuiKey_ReservedForModAlt},
+			    {"ReservedForModSuper", ImGuiKey_ReservedForModSuper},
+			    {"NamedKey_END", ImGuiKey_NamedKey_END},
+			    {"Mod_None", ImGuiMod_None},
+			    {"Mod_Ctrl", ImGuiMod_Ctrl},
+			    {"Mod_Shift", ImGuiMod_Shift},
+			    {"Mod_Alt", ImGuiMod_Alt},
+			    {"Mod_Super", ImGuiMod_Super},
+			    {"Mod_Mask_", ImGuiMod_Mask_},
+			    {"NamedKey_COUNT", ImGuiKey_NamedKey_COUNT},
+			    {"COUNT", ImGuiKey_COUNT},
+			    {"Mod_Shortcut", ImGuiMod_Shortcut},
+			    {"ModCtrl", ImGuiKey_ModCtrl},
+			    {"ModShift", ImGuiKey_ModShift},
+			    {"ModAlt", ImGuiKey_ModAlt},
+			    {"ModSuper", ImGuiKey_ModSuper},
+			    {"KeyPadEnter", ImGuiKey_KeypadEnter},
+			});
+			RegisterEnum(state, "ImGuiKey", imKey.data(), imKey.size());
 
-			static const EnumEntry hoveredFlags[] = {
-				{"None", 0}, {"ChildWindows", 1}, {"RootWindow", 2}, {"AnyWindow", 4},
-				{"NoPopupHierarchy", 8}, {"AllowWhenBlockedByPopup", 32},
-				{"AllowWhenBlockedByActiveItem", 128}, {"AllowWhenOverlappedByItem", 256},
-				{"AllowWhenOverlappedByWindow", 512}, {"AllowWhenDisabled", 1024},
-				{"NoNavOverride", 2048}, {"AllowWhenOverlapped", 768}, {"RectOnly", 928},
-				{"RootAndChildWindows", 3}, {"ForTooltip", 4096}, {"Stationary", 8192},
-				{"DelayNone", 16384}, {"DelayShort", 32768}, {"DelayNormal", 65536},
-				{"NoSharedDelay", 131072}
-			};
-			RegisterEnum(state, "ImGuiHoveredFlags", hoveredFlags, std::size(hoveredFlags));
+			static constexpr auto hoveredFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiHoveredFlags_None},
+			    {"ChildWindows", ImGuiHoveredFlags_ChildWindows},
+			    {"RootWindow", ImGuiHoveredFlags_RootWindow},
+			    {"AnyWindow", ImGuiHoveredFlags_AnyWindow},
+			    {"NoPopupHierarchy", ImGuiHoveredFlags_NoPopupHierarchy},
+			    {"AllowWhenBlockedByPopup", ImGuiHoveredFlags_AllowWhenBlockedByPopup},
+			    {"AllowWhenBlockedByActiveItem", ImGuiHoveredFlags_AllowWhenBlockedByActiveItem},
+			    {"AllowWhenOverlappedByItem", ImGuiHoveredFlags_AllowWhenOverlappedByItem},
+			    {"AllowWhenOverlappedByWindow", ImGuiHoveredFlags_AllowWhenOverlappedByWindow},
+			    {"AllowWhenDisabled", ImGuiHoveredFlags_AllowWhenDisabled},
+			    {"NoNavOverride", ImGuiHoveredFlags_NoNavOverride},
+			    {"AllowWhenOverlapped", ImGuiHoveredFlags_AllowWhenOverlapped},
+			    {"RectOnly", ImGuiHoveredFlags_RectOnly},
+			    {"RootAndChildWindows", ImGuiHoveredFlags_RootAndChildWindows},
+			    {"ForTooltip", ImGuiHoveredFlags_ForTooltip},
+			    {"Stationary", ImGuiHoveredFlags_Stationary},
+			    {"DelayNone", ImGuiHoveredFlags_DelayNone},
+			    {"DelayShort", ImGuiHoveredFlags_DelayShort},
+			    {"DelayNormal", ImGuiHoveredFlags_DelayNormal},
+			    {"NoSharedDelay", ImGuiHoveredFlags_NoSharedDelay},
+			});
+			RegisterEnum(state, "ImGuiHoveredFlags", hoveredFlags.data(), hoveredFlags.size());
 
-			static const EnumEntry focusedFlags[] = {
-				{"AnyWindow", 4}, {"ChildWindows", 1}, {"None", 0},
-				{"RootAndChildWindows", 3}, {"RootWindow", 2}
-			};
-			RegisterEnum(state, "ImGuiFocusedFlags", focusedFlags, std::size(focusedFlags));
+			static constexpr auto focusedFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiFocusedFlags_None},
+			    {"ChildWindows", ImGuiFocusedFlags_ChildWindows},
+			    {"RootWindow", ImGuiFocusedFlags_RootWindow},
+			    {"AnyWindow", ImGuiFocusedFlags_AnyWindow},
+			    {"NoPopupHierarchy", ImGuiFocusedFlags_NoPopupHierarchy},
+			    {"RootAndChildWindows", ImGuiFocusedFlags_RootAndChildWindows},
+			});
+			RegisterEnum(state, "ImGuiFocusedFlags", focusedFlags.data(), focusedFlags.size());
 
-			static const EnumEntry cond[] = {
-				{"Always", 1}, {"Appearing", 8}, {"FirstUseEver", 4},
-				{"None", 0}, {"Once", 2}
-			};
-			RegisterEnum(state, "ImGuiCond", cond, std::size(cond));
+			static constexpr auto cond = std::to_array<EnumEntry>({
+			    {"None", ImGuiCond_None},
+			    {"Always", ImGuiCond_Always},
+			    {"Once", ImGuiCond_Once},
+			    {"FirstUseEver", ImGuiCond_FirstUseEver},
+			    {"Appearing", ImGuiCond_Appearing},
+			});
+			RegisterEnum(state, "ImGuiCond", cond.data(), cond.size());
 
-			static const EnumEntry col[] = {
-				{"Text", 0}, {"TextDisabled", 1}, {"WindowBg", 2}, {"ChildBg", 3},
-				{"PopupBg", 4}, {"Border", 5}, {"BorderShadow", 6}, {"FrameBg", 7},
-				{"FrameBgHovered", 8}, {"FrameBgActive", 9}, {"TitleBg", 10},
-				{"TitleBgActive", 11}, {"TitleBgCollapsed", 12}, {"MenuBarBg", 13},
-				{"ScrollbarBg", 14}, {"ScrollbarGrab", 15}, {"ScrollbarGrabHovered", 16},
-				{"ScrollbarGrabActive", 17}, {"CheckMark", 18}, {"SliderGrab", 19},
-				{"SliderGrabActive", 20}, {"Button", 21}, {"ButtonHovered", 22},
-				{"ButtonActive", 23}, {"Header", 24}, {"HeaderHovered", 25},
-				{"HeaderActive", 26}, {"Separator", 27}, {"SeparatorHovered", 28},
-				{"SeparatorActive", 29}, {"ResizeGrip", 30}, {"ResizeGripHovered", 31},
-				{"ResizeGripActive", 32}, {"InputTextCursor", 33}, {"TabHovered", 34},
-				{"Tab", 35}, {"TabSelected", 36}, {"TabSelectedOverline", 37},
-				{"TabDimmed", 38}, {"TabDimmedSelected", 39}, {"TabDimmedSelectedOverline", 40},
-				{"PlotLines", 41}, {"PlotLinesHovered", 42}, {"PlotHistogram", 43},
-				{"PlotHistogramHovered", 44}, {"TableHeaderBg", 45}, {"TableBorderStrong", 46},
-				{"TableBorderLight", 47}, {"TableRowBg", 48}, {"TableRowBgAlt", 49},
-				{"TextLink", 50}, {"TextSelectedBg", 51}, {"TreeLines", 52},
-				{"DragDropTarget", 53}, {"NavCursor", 54}, {"NavWindowingHighlight", 55},
-				{"NavWindowingDimBg", 56}, {"ModalWindowDimBg", 57}, {"COUNT", 58},
-				// renamed aliases kept for script compatibility
-				{"TabActive", 36}, {"TabUnfocused", 38}, {"TabUnfocusedActive", 39},
-				{"NavHighlight", 54}, {"ModalWindowDarkening", 57}
-			};
-			RegisterEnum(state, "ImGuiCol", col, std::size(col));
+			static constexpr auto col = std::to_array<EnumEntry>({
+			    {"Text", ImGuiCol_Text},
+			    {"TextDisabled", ImGuiCol_TextDisabled},
+			    {"WindowBg", ImGuiCol_WindowBg},
+			    {"ChildBg", ImGuiCol_ChildBg},
+			    {"PopupBg", ImGuiCol_PopupBg},
+			    {"Border", ImGuiCol_Border},
+			    {"BorderShadow", ImGuiCol_BorderShadow},
+			    {"FrameBg", ImGuiCol_FrameBg},
+			    {"FrameBgHovered", ImGuiCol_FrameBgHovered},
+			    {"FrameBgActive", ImGuiCol_FrameBgActive},
+			    {"TitleBg", ImGuiCol_TitleBg},
+			    {"TitleBgActive", ImGuiCol_TitleBgActive},
+			    {"TitleBgCollapsed", ImGuiCol_TitleBgCollapsed},
+			    {"MenuBarBg", ImGuiCol_MenuBarBg},
+			    {"ScrollbarBg", ImGuiCol_ScrollbarBg},
+			    {"ScrollbarGrab", ImGuiCol_ScrollbarGrab},
+			    {"ScrollbarGrabHovered", ImGuiCol_ScrollbarGrabHovered},
+			    {"ScrollbarGrabActive", ImGuiCol_ScrollbarGrabActive},
+			    {"CheckMark", ImGuiCol_CheckMark},
+			    {"SliderGrab", ImGuiCol_SliderGrab},
+			    {"SliderGrabActive", ImGuiCol_SliderGrabActive},
+			    {"Button", ImGuiCol_Button},
+			    {"ButtonHovered", ImGuiCol_ButtonHovered},
+			    {"ButtonActive", ImGuiCol_ButtonActive},
+			    {"Header", ImGuiCol_Header},
+			    {"HeaderHovered", ImGuiCol_HeaderHovered},
+			    {"HeaderActive", ImGuiCol_HeaderActive},
+			    {"Separator", ImGuiCol_Separator},
+			    {"SeparatorHovered", ImGuiCol_SeparatorHovered},
+			    {"SeparatorActive", ImGuiCol_SeparatorActive},
+			    {"ResizeGrip", ImGuiCol_ResizeGrip},
+			    {"ResizeGripHovered", ImGuiCol_ResizeGripHovered},
+			    {"ResizeGripActive", ImGuiCol_ResizeGripActive},
+			    {"InputTextCursor", ImGuiCol_InputTextCursor},
+			    {"TabHovered", ImGuiCol_TabHovered},
+			    {"Tab", ImGuiCol_Tab},
+			    {"TabSelected", ImGuiCol_TabSelected},
+			    {"TabSelectedOverline", ImGuiCol_TabSelectedOverline},
+			    {"TabDimmed", ImGuiCol_TabDimmed},
+			    {"TabDimmedSelected", ImGuiCol_TabDimmedSelected},
+			    {"TabDimmedSelectedOverline", ImGuiCol_TabDimmedSelectedOverline},
+			    {"PlotLines", ImGuiCol_PlotLines},
+			    {"PlotLinesHovered", ImGuiCol_PlotLinesHovered},
+			    {"PlotHistogram", ImGuiCol_PlotHistogram},
+			    {"PlotHistogramHovered", ImGuiCol_PlotHistogramHovered},
+			    {"TableHeaderBg", ImGuiCol_TableHeaderBg},
+			    {"TableBorderStrong", ImGuiCol_TableBorderStrong},
+			    {"TableBorderLight", ImGuiCol_TableBorderLight},
+			    {"TableRowBg", ImGuiCol_TableRowBg},
+			    {"TableRowBgAlt", ImGuiCol_TableRowBgAlt},
+			    {"TextLink", ImGuiCol_TextLink},
+			    {"TextSelectedBg", ImGuiCol_TextSelectedBg},
+			    {"TreeLines", ImGuiCol_TreeLines},
+			    {"DragDropTarget", ImGuiCol_DragDropTarget},
+			    {"NavCursor", ImGuiCol_NavCursor},
+			    {"NavWindowingHighlight", ImGuiCol_NavWindowingHighlight},
+			    {"NavWindowingDimBg", ImGuiCol_NavWindowingDimBg},
+			    {"ModalWindowDimBg", ImGuiCol_ModalWindowDimBg},
+			    {"COUNT", ImGuiCol_COUNT},
+			    {"TabActive", ImGuiCol_TabActive},
+			    {"TabUnfocused", ImGuiCol_TabUnfocused},
+			    {"TabUnfocusedActive", ImGuiCol_TabUnfocusedActive},
+			    {"NavHighlight", ImGuiCol_NavHighlight},
+			    {"ModalWindowDarkening", ImGuiCol_ModalWindowDimBg},
+			});
+			RegisterEnum(state, "ImGuiCol", col.data(), col.size());
 
-			static const EnumEntry dir[] = {
-				{"COUNT", 4}, {"Down", 3}, {"Left", 0},
-				{"None", -1}, {"Right", 1}, {"Up", 2}
-			};
-			RegisterEnum(state, "ImGuiDir", dir, std::size(dir));
+			static constexpr auto dir = std::to_array<EnumEntry>({
+			    {"None", ImGuiDir_None},
+			    {"Left", ImGuiDir_Left},
+			    {"Right", ImGuiDir_Right},
+			    {"Up", ImGuiDir_Up},
+			    {"Down", ImGuiDir_Down},
+			    {"COUNT", ImGuiDir_COUNT},
+			});
+			RegisterEnum(state, "ImGuiDir", dir.data(), dir.size());
 
-			static const EnumEntry comboFlags[] = {
-				{"HeightLarge", 8}, {"HeightLargest", 16}, {"HeightMask", 30},
-				{"HeightRegular", 4}, {"HeightSmall", 2}, {"NoArrowButton", 32},
-				{"NoPreview", 64}, {"None", 0}, {"PopupAlignLeft", 1}
-			};
-			RegisterEnum(state, "ImGuiComboFlags", comboFlags, std::size(comboFlags));
+			static constexpr auto buttonFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiButtonFlags_None},
+			    {"MouseButtonLeft", ImGuiButtonFlags_MouseButtonLeft},
+			    {"MouseButtonRight", ImGuiButtonFlags_MouseButtonRight},
+			    {"MouseButtonMiddle", ImGuiButtonFlags_MouseButtonMiddle},
+			    {"MouseButtonMask_", ImGuiButtonFlags_MouseButtonMask_},
+			    {"EnableNav", ImGuiButtonFlags_EnableNav},
+			});
+			RegisterEnum(state, "ImGuiButtonFlags", buttonFlags.data(), buttonFlags.size());
 
-			static const EnumEntry inputFlags[] = {
-				{"None", 0}, {"CharsDecimal", 1}, {"CharsHexadecimal", 2},
-				{"CharsScientific", 4}, {"CharsUppercase", 8}, {"CharsNoBlank", 16},
-				{"AllowTabInput", 32}, {"EnterReturnsTrue", 64}, {"EscapeClearsAll", 128},
-				{"CtrlEnterForNewLine", 256}, {"ReadOnly", 512}, {"Password", 1024},
-				{"AlwaysOverwrite", 2048}, {"AutoSelectAll", 4096}, {"ParseEmptyRefVal", 8192},
-				{"DisplayEmptyRefVal", 16384}, {"NoHorizontalScroll", 32768},
-				{"NoUndoRedo", 65536}, {"ElideLeft", 131072}, {"CallbackCompletion", 262144},
-				{"CallbackHistory", 524288}, {"CallbackAlways", 1048576},
-				{"CallbackCharFilter", 2097152}, {"CallbackResize", 4194304},
-				{"CallbackEdit", 8388608}
-			};
-			RegisterEnum(state, "ImGuiInputTextFlags", inputFlags, std::size(inputFlags));
+			static constexpr auto comboFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiComboFlags_None},
+			    {"PopupAlignLeft", ImGuiComboFlags_PopupAlignLeft},
+			    {"HeightSmall", ImGuiComboFlags_HeightSmall},
+			    {"HeightRegular", ImGuiComboFlags_HeightRegular},
+			    {"HeightLarge", ImGuiComboFlags_HeightLarge},
+			    {"HeightLargest", ImGuiComboFlags_HeightLargest},
+			    {"NoArrowButton", ImGuiComboFlags_NoArrowButton},
+			    {"NoPreview", ImGuiComboFlags_NoPreview},
+			    {"WidthFitPreview", ImGuiComboFlags_WidthFitPreview},
+			    {"HeightMask_", ImGuiComboFlags_HeightMask_},
+			    {"HeightMask", ImGuiComboFlags_HeightMask_},
+			});
+			RegisterEnum(state, "ImGuiComboFlags", comboFlags.data(), comboFlags.size());
 
-			static const EnumEntry colorEdit[] = {
-				{"None", 0}, {"NoAlpha", 2}, {"NoPicker", 4}, {"NoOptions", 8},
-				{"NoSmallPreview", 16}, {"NoInputs", 32}, {"NoTooltip", 64}, {"NoLabel", 128},
-				{"NoSidePreview", 256}, {"NoDragDrop", 512}, {"NoBorder", 1024},
-				{"AlphaOpaque", 2048}, {"AlphaNoBg", 4096}, {"AlphaPreviewHalf", 8192},
-				{"AlphaBar", 65536}, {"HDR", 524288}, {"DisplayRGB", 1048576},
-				{"DisplayHSV", 2097152}, {"DisplayHex", 4194304}, {"Uint8", 8388608},
-				{"Float", 16777216}, {"PickerHueBar", 33554432}, {"PickerHueWheel", 67108864},
-				{"InputRGB", 134217728}, {"InputHSV", 268435456}, {"DefaultOptions_", 177209344},
-				{"DisplayMask_", 7340032}, {"DataTypeMask_", 25165824}, {"PickerMask_", 100663296},
-				{"InputMask_", 402653184}
-			};
-			RegisterEnum(state, "ImGuiColorEditFlags", colorEdit, std::size(colorEdit));
+			static constexpr auto inputFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiInputTextFlags_None},
+			    {"CharsDecimal", ImGuiInputTextFlags_CharsDecimal},
+			    {"CharsHexadecimal", ImGuiInputTextFlags_CharsHexadecimal},
+			    {"CharsScientific", ImGuiInputTextFlags_CharsScientific},
+			    {"CharsUppercase", ImGuiInputTextFlags_CharsUppercase},
+			    {"CharsNoBlank", ImGuiInputTextFlags_CharsNoBlank},
+			    {"AllowTabInput", ImGuiInputTextFlags_AllowTabInput},
+			    {"EnterReturnsTrue", ImGuiInputTextFlags_EnterReturnsTrue},
+			    {"EscapeClearsAll", ImGuiInputTextFlags_EscapeClearsAll},
+			    {"CtrlEnterForNewLine", ImGuiInputTextFlags_CtrlEnterForNewLine},
+			    {"ReadOnly", ImGuiInputTextFlags_ReadOnly},
+			    {"Password", ImGuiInputTextFlags_Password},
+			    {"AlwaysOverwrite", ImGuiInputTextFlags_AlwaysOverwrite},
+			    {"AutoSelectAll", ImGuiInputTextFlags_AutoSelectAll},
+			    {"ParseEmptyRefVal", ImGuiInputTextFlags_ParseEmptyRefVal},
+			    {"DisplayEmptyRefVal", ImGuiInputTextFlags_DisplayEmptyRefVal},
+			    {"NoHorizontalScroll", ImGuiInputTextFlags_NoHorizontalScroll},
+			    {"NoUndoRedo", ImGuiInputTextFlags_NoUndoRedo},
+			    {"ElideLeft", ImGuiInputTextFlags_ElideLeft},
+			    {"CallbackCompletion", ImGuiInputTextFlags_CallbackCompletion},
+			    {"CallbackHistory", ImGuiInputTextFlags_CallbackHistory},
+			    {"CallbackAlways", ImGuiInputTextFlags_CallbackAlways},
+			    {"CallbackCharFilter", ImGuiInputTextFlags_CallbackCharFilter},
+			    {"CallbackResize", ImGuiInputTextFlags_CallbackResize},
+			    {"CallbackEdit", ImGuiInputTextFlags_CallbackEdit},
+			});
+			RegisterEnum(state, "ImGuiInputTextFlags", inputFlags.data(), inputFlags.size());
 
-			static const EnumEntry treeFlags[] = {
-				{"None", 0}, {"Selected", 1}, {"Framed", 2}, {"AllowOverlap", 4},
-				{"NoTreePushOnOpen", 8}, {"NoAutoOpenOnLog", 16}, {"DefaultOpen", 32},
-				{"OpenOnDoubleClick", 64}, {"OpenOnArrow", 128}, {"Leaf", 256},
-				{"Bullet", 512}, {"FramePadding", 1024}, {"SpanAvailWidth", 2048},
-				{"SpanFullWidth", 4096}, {"SpanLabelWidth", 8192}, {"SpanAllColumns", 16384},
-				{"LabelSpanAllColumns", 32768}, {"NavLeftJumpsToParent", 131072},
-				{"CollapsingHeader", 26},
-				// renamed aliases kept for script compatibility
-				{"AllowItemOverlap", 4}, {"NavLeftJumpsBackHere", 131072}
-			};
-			RegisterEnum(state, "ImGuiTreeNodeFlags", treeFlags, std::size(treeFlags));
+			static constexpr auto sliderFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiSliderFlags_None},
+			    {"Logarithmic", ImGuiSliderFlags_Logarithmic},
+			    {"NoRoundToFormat", ImGuiSliderFlags_NoRoundToFormat},
+			    {"NoInput", ImGuiSliderFlags_NoInput},
+			    {"WrapAround", ImGuiSliderFlags_WrapAround},
+			    {"ClampOnInput", ImGuiSliderFlags_ClampOnInput},
+			    {"ClampZeroRange", ImGuiSliderFlags_ClampZeroRange},
+			    {"NoSpeedTweaks", ImGuiSliderFlags_NoSpeedTweaks},
+			    {"AlwaysClamp", ImGuiSliderFlags_AlwaysClamp},
+			    {"InvalidMask_", ImGuiSliderFlags_InvalidMask_},
+			});
+			RegisterEnum(state, "ImGuiSliderFlags", sliderFlags.data(), sliderFlags.size());
 
-			static const EnumEntry selectFlags[] = {
-				{"AllowDoubleClick", 4}, {"AllowItemOverlap", 16},
-				{"Disabled", 8}, {"DontClosePopups", 1},
-				{"None", 0}, {"SpanAllColumns", 2}
-			};
-			RegisterEnum(state, "ImGuiSelectableFlags", selectFlags, std::size(selectFlags));
+			static constexpr auto colorEdit = std::to_array<EnumEntry>({
+			    {"None", ImGuiColorEditFlags_None},
+			    {"NoAlpha", ImGuiColorEditFlags_NoAlpha},
+			    {"NoPicker", ImGuiColorEditFlags_NoPicker},
+			    {"NoOptions", ImGuiColorEditFlags_NoOptions},
+			    {"NoSmallPreview", ImGuiColorEditFlags_NoSmallPreview},
+			    {"NoInputs", ImGuiColorEditFlags_NoInputs},
+			    {"NoTooltip", ImGuiColorEditFlags_NoTooltip},
+			    {"NoLabel", ImGuiColorEditFlags_NoLabel},
+			    {"NoSidePreview", ImGuiColorEditFlags_NoSidePreview},
+			    {"NoDragDrop", ImGuiColorEditFlags_NoDragDrop},
+			    {"NoBorder", ImGuiColorEditFlags_NoBorder},
+			    {"AlphaOpaque", ImGuiColorEditFlags_AlphaOpaque},
+			    {"AlphaNoBg", ImGuiColorEditFlags_AlphaNoBg},
+			    {"AlphaPreviewHalf", ImGuiColorEditFlags_AlphaPreviewHalf},
+			    {"AlphaBar", ImGuiColorEditFlags_AlphaBar},
+			    {"HDR", ImGuiColorEditFlags_HDR},
+			    {"DisplayRGB", ImGuiColorEditFlags_DisplayRGB},
+			    {"DisplayHSV", ImGuiColorEditFlags_DisplayHSV},
+			    {"DisplayHex", ImGuiColorEditFlags_DisplayHex},
+			    {"Uint8", ImGuiColorEditFlags_Uint8},
+			    {"Float", ImGuiColorEditFlags_Float},
+			    {"PickerHueBar", ImGuiColorEditFlags_PickerHueBar},
+			    {"PickerHueWheel", ImGuiColorEditFlags_PickerHueWheel},
+			    {"InputRGB", ImGuiColorEditFlags_InputRGB},
+			    {"InputHSV", ImGuiColorEditFlags_InputHSV},
+			    {"DefaultOptions_", ImGuiColorEditFlags_DefaultOptions_},
+			    {"AlphaMask_", ImGuiColorEditFlags_AlphaMask_},
+			    {"DisplayMask_", ImGuiColorEditFlags_DisplayMask_},
+			    {"DataTypeMask_", ImGuiColorEditFlags_DataTypeMask_},
+			    {"PickerMask_", ImGuiColorEditFlags_PickerMask_},
+			    {"InputMask_", ImGuiColorEditFlags_InputMask_},
+			    {"AlphaPreview", ImGuiColorEditFlags_AlphaPreview},
+			});
+			RegisterEnum(state, "ImGuiColorEditFlags", colorEdit.data(), colorEdit.size());
 
-			static const EnumEntry popupFlags[] = {
-				{"None", 0}, {"MouseButtonLeft", 0}, {"MouseButtonRight", 1},
-				{"MouseButtonMiddle", 2}, {"MouseButtonMask_", 31}, {"MouseButtonDefault_", 1},
-				{"NoReopen", 32}, {"NoOpenOverExistingPopup", 128}, {"NoOpenOverItems", 256},
-				{"AnyPopupId", 1024}, {"AnyPopupLevel", 2048}, {"AnyPopup", 3072}
-			};
-			RegisterEnum(state, "ImGuiPopupFlags", popupFlags, std::size(popupFlags));
+			static constexpr auto treeFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiTreeNodeFlags_None},
+			    {"Selected", ImGuiTreeNodeFlags_Selected},
+			    {"Framed", ImGuiTreeNodeFlags_Framed},
+			    {"AllowOverlap", ImGuiTreeNodeFlags_AllowOverlap},
+			    {"NoTreePushOnOpen", ImGuiTreeNodeFlags_NoTreePushOnOpen},
+			    {"NoAutoOpenOnLog", ImGuiTreeNodeFlags_NoAutoOpenOnLog},
+			    {"DefaultOpen", ImGuiTreeNodeFlags_DefaultOpen},
+			    {"OpenOnDoubleClick", ImGuiTreeNodeFlags_OpenOnDoubleClick},
+			    {"OpenOnArrow", ImGuiTreeNodeFlags_OpenOnArrow},
+			    {"Leaf", ImGuiTreeNodeFlags_Leaf},
+			    {"Bullet", ImGuiTreeNodeFlags_Bullet},
+			    {"FramePadding", ImGuiTreeNodeFlags_FramePadding},
+			    {"SpanAvailWidth", ImGuiTreeNodeFlags_SpanAvailWidth},
+			    {"SpanFullWidth", ImGuiTreeNodeFlags_SpanFullWidth},
+			    {"SpanLabelWidth", ImGuiTreeNodeFlags_SpanLabelWidth},
+			    {"SpanAllColumns", ImGuiTreeNodeFlags_SpanAllColumns},
+			    {"LabelSpanAllColumns", ImGuiTreeNodeFlags_LabelSpanAllColumns},
+			    {"NavLeftJumpsToParent", ImGuiTreeNodeFlags_NavLeftJumpsToParent},
+			    {"CollapsingHeader", ImGuiTreeNodeFlags_CollapsingHeader},
+			    {"DrawLinesNone", ImGuiTreeNodeFlags_DrawLinesNone},
+			    {"DrawLinesFull", ImGuiTreeNodeFlags_DrawLinesFull},
+			    {"DrawLinesToNodes", ImGuiTreeNodeFlags_DrawLinesToNodes},
+			    {"NavLeftJumpsBackHere", ImGuiTreeNodeFlags_NavLeftJumpsBackHere},
+			    {"SpanTextWidth", ImGuiTreeNodeFlags_SpanTextWidth},
+			    {"AllowItemOverlap", ImGuiTreeNodeFlags_AllowItemOverlap},
+			});
+			RegisterEnum(state, "ImGuiTreeNodeFlags", treeFlags.data(), treeFlags.size());
 
-			static const EnumEntry tabBar[] = {
-				{"None", 0}, {"Reorderable", 1}, {"AutoSelectNewTabs", 2},
-				{"TabListPopupButton", 4}, {"NoCloseWithMiddleMouseButton", 8},
-				{"NoTabListScrollingButtons", 16}, {"NoTooltip", 32},
-				{"DrawSelectedOverline", 64}, {"FittingPolicyResizeDown", 128},
-				{"FittingPolicyScroll", 256}, {"FittingPolicyMask_", 384},
-				{"FittingPolicyDefault_", 128}
-			};
-			RegisterEnum(state, "ImGuiTabBarFlags", tabBar, std::size(tabBar));
+			static constexpr auto selectFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiSelectableFlags_None},
+			    {"NoAutoClosePopups", ImGuiSelectableFlags_NoAutoClosePopups},
+			    {"SpanAllColumns", ImGuiSelectableFlags_SpanAllColumns},
+			    {"AllowDoubleClick", ImGuiSelectableFlags_AllowDoubleClick},
+			    {"Disabled", ImGuiSelectableFlags_Disabled},
+			    {"AllowOverlap", ImGuiSelectableFlags_AllowOverlap},
+			    {"Highlight", ImGuiSelectableFlags_Highlight},
+			    {"DontClosePopups", ImGuiSelectableFlags_DontClosePopups},
+			    {"AllowItemOverlap", ImGuiSelectableFlags_AllowItemOverlap},
+			});
+			RegisterEnum(state, "ImGuiSelectableFlags", selectFlags.data(), selectFlags.size());
 
-			static const EnumEntry tableColumn[] = {
-				{"DefaultSort", 4}, {"Disabled", 1},
-				{"IndentDisabled", 131072}, {"IndentEnable", 65536},
-				{"IndentMask_", 196608}, {"IsEnabled", 16777216},
-				{"IsHovered", 134217728}, {"IsSorted", 67108864},
-				{"IsVisible", 33554432}, {"NoClip", 256},
-				{"NoDirectResize_", 1073741824}, {"NoHeaderLabel", 4096},
-				{"NoHeaderWidth", 8192}, {"NoHide", 128},
-				{"NoReorder", 64}, {"NoResize", 32},
-				{"NoSort", 512}, {"NoSortAscending", 1024},
-				{"NoSortDescending", 2048}, {"None", 0},
-				{"PreferSortAscending", 16384}, {"PreferSortDescending", 32768},
-				{"StatusMask_", 251658240}, {"WidthFixed", 16},
-				{"WidthMask_", 24}, {"WidthStretch", 8}
-			};
-			RegisterEnum(state, "ImGuiTableColumnFlags", tableColumn, std::size(tableColumn));
+			static constexpr auto popupFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiPopupFlags_None},
+			    {"MouseButtonLeft", ImGuiPopupFlags_MouseButtonLeft},
+			    {"MouseButtonRight", ImGuiPopupFlags_MouseButtonRight},
+			    {"MouseButtonMiddle", ImGuiPopupFlags_MouseButtonMiddle},
+			    {"MouseButtonMask_", ImGuiPopupFlags_MouseButtonMask_},
+			    {"MouseButtonDefault_", ImGuiPopupFlags_MouseButtonDefault_},
+			    {"NoReopen", ImGuiPopupFlags_NoReopen},
+			    {"NoOpenOverExistingPopup", ImGuiPopupFlags_NoOpenOverExistingPopup},
+			    {"NoOpenOverItems", ImGuiPopupFlags_NoOpenOverItems},
+			    {"AnyPopupId", ImGuiPopupFlags_AnyPopupId},
+			    {"AnyPopupLevel", ImGuiPopupFlags_AnyPopupLevel},
+			    {"AnyPopup", ImGuiPopupFlags_AnyPopup},
+			});
+			RegisterEnum(state, "ImGuiPopupFlags", popupFlags.data(), popupFlags.size());
 
-			static const EnumEntry tableFlags[] = {
-				{"Borders", 1920}, {"BordersH", 384},
-				{"BordersInner", 640}, {"BordersInnerH", 128},
-				{"BordersInnerV", 512}, {"BordersOuter", 1280},
-				{"BordersOuterH", 256}, {"BordersOuterV", 1024},
-				{"BordersV", 1536}, {"ContextMenuInBody", 32},
-				{"Hideable", 4}, {"NoBordersInBody", 2048},
-				{"NoBordersInBodyUntilResize", 4096}, {"NoClip", 1048576},
-				{"NoHostExtendX", 65536}, {"NoHostExtendY", 131072},
-				{"NoKeepColumnsVisible", 262144}, {"NoPadInnerX", 8388608},
-				{"NoPadOuterX", 4194304}, {"NoSavedSettings", 16},
-				{"None", 0}, {"PadOuterX", 2097152},
-				{"PreciseWidths", 524288}, {"Reorderable", 2},
-				{"Resizable", 1}, {"RowBg", 64},
-				{"ScrollX", 16777216}, {"ScrollY", 33554432},
-				{"SizingFixedFit", 8192}, {"SizingFixedSame", 16384},
-				{"SizingMask_", 57344}, {"SizingStretchProp", 24576},
-				{"SizingStretchSame", 32768}, {"SortMulti", 67108864},
-				{"SortTristate", 134217728}, {"Sortable", 8}
-			};
-			RegisterEnum(state, "ImGuiTableFlags", tableFlags, std::size(tableFlags));
+			static constexpr auto tabBar = std::to_array<EnumEntry>({
+			    {"None", ImGuiTabBarFlags_None},
+			    {"Reorderable", ImGuiTabBarFlags_Reorderable},
+			    {"AutoSelectNewTabs", ImGuiTabBarFlags_AutoSelectNewTabs},
+			    {"TabListPopupButton", ImGuiTabBarFlags_TabListPopupButton},
+			    {"NoCloseWithMiddleMouseButton", ImGuiTabBarFlags_NoCloseWithMiddleMouseButton},
+			    {"NoTabListScrollingButtons", ImGuiTabBarFlags_NoTabListScrollingButtons},
+			    {"NoTooltip", ImGuiTabBarFlags_NoTooltip},
+			    {"DrawSelectedOverline", ImGuiTabBarFlags_DrawSelectedOverline},
+			    {"FittingPolicyResizeDown", ImGuiTabBarFlags_FittingPolicyResizeDown},
+			    {"FittingPolicyScroll", ImGuiTabBarFlags_FittingPolicyScroll},
+			    {"FittingPolicyMask_", ImGuiTabBarFlags_FittingPolicyMask_},
+			    {"FittingPolicyDefault_", ImGuiTabBarFlags_FittingPolicyDefault_},
+			});
+			RegisterEnum(state, "ImGuiTabBarFlags", tabBar.data(), tabBar.size());
 
-			static const EnumEntry styleVar[] = {
-				{"Alpha", 0}, {"DisabledAlpha", 1}, {"WindowPadding", 2}, {"WindowRounding", 3},
-				{"WindowBorderSize", 4}, {"WindowMinSize", 5}, {"WindowTitleAlign", 6},
-				{"ChildRounding", 7}, {"ChildBorderSize", 8}, {"PopupRounding", 9},
-				{"PopupBorderSize", 10}, {"FramePadding", 11}, {"FrameRounding", 12},
-				{"FrameBorderSize", 13}, {"ItemSpacing", 14}, {"ItemInnerSpacing", 15},
-				{"IndentSpacing", 16}, {"CellPadding", 17}, {"ScrollbarSize", 18},
-				{"ScrollbarRounding", 19}, {"GrabMinSize", 20}, {"GrabRounding", 21},
-				{"ImageBorderSize", 22}, {"TabRounding", 23}, {"TabBorderSize", 24},
-				{"TabBarBorderSize", 25}, {"TabBarOverlineSize", 26}, {"TableAngledHeadersAngle", 27},
-				{"TableAngledHeadersTextAlign", 28}, {"TreeLinesSize", 29}, {"TreeLinesRounding", 30},
-				{"ButtonTextAlign", 31}, {"SelectableTextAlign", 32}, {"SeparatorTextBorderSize", 33},
-				{"SeparatorTextAlign", 34}, {"SeparatorTextPadding", 35}, {"COUNT", 36}
-			};
-			RegisterEnum(state, "ImGuiStyleVar", styleVar, std::size(styleVar));
+			static constexpr auto tableColumn = std::to_array<EnumEntry>({
+			    {"None", ImGuiTableColumnFlags_None},
+			    {"Disabled", ImGuiTableColumnFlags_Disabled},
+			    {"DefaultHide", ImGuiTableColumnFlags_DefaultHide},
+			    {"DefaultSort", ImGuiTableColumnFlags_DefaultSort},
+			    {"WidthStretch", ImGuiTableColumnFlags_WidthStretch},
+			    {"WidthFixed", ImGuiTableColumnFlags_WidthFixed},
+			    {"NoResize", ImGuiTableColumnFlags_NoResize},
+			    {"NoReorder", ImGuiTableColumnFlags_NoReorder},
+			    {"NoHide", ImGuiTableColumnFlags_NoHide},
+			    {"NoClip", ImGuiTableColumnFlags_NoClip},
+			    {"NoSort", ImGuiTableColumnFlags_NoSort},
+			    {"NoSortAscending", ImGuiTableColumnFlags_NoSortAscending},
+			    {"NoSortDescending", ImGuiTableColumnFlags_NoSortDescending},
+			    {"NoHeaderLabel", ImGuiTableColumnFlags_NoHeaderLabel},
+			    {"NoHeaderWidth", ImGuiTableColumnFlags_NoHeaderWidth},
+			    {"PreferSortAscending", ImGuiTableColumnFlags_PreferSortAscending},
+			    {"PreferSortDescending", ImGuiTableColumnFlags_PreferSortDescending},
+			    {"IndentEnable", ImGuiTableColumnFlags_IndentEnable},
+			    {"IndentDisable", ImGuiTableColumnFlags_IndentDisable},
+			    {"AngledHeader", ImGuiTableColumnFlags_AngledHeader},
+			    {"IsEnabled", ImGuiTableColumnFlags_IsEnabled},
+			    {"IsVisible", ImGuiTableColumnFlags_IsVisible},
+			    {"IsSorted", ImGuiTableColumnFlags_IsSorted},
+			    {"IsHovered", ImGuiTableColumnFlags_IsHovered},
+			    {"WidthMask_", ImGuiTableColumnFlags_WidthMask_},
+			    {"IndentMask_", ImGuiTableColumnFlags_IndentMask_},
+			    {"StatusMask_", ImGuiTableColumnFlags_StatusMask_},
+			    {"NoDirectResize_", ImGuiTableColumnFlags_NoDirectResize_},
+			    {"IndentDisabled", ImGuiTableColumnFlags_IndentDisable},
+			});
+			RegisterEnum(state, "ImGuiTableColumnFlags", tableColumn.data(), tableColumn.size());
 
-			static const EnumEntry tabItem[] = {
-				{"NoCloseWithMiddleMouseButton", 4}, {"NoPushId", 8},
-				{"NoTooltip", 16}, {"None", 0},
-				{"SetSelected", 2}, {"UnsavedDocument", 1}
-			};
-			RegisterEnum(state, "ImGuiTabItemFlags", tabItem, std::size(tabItem));
+			static constexpr auto tableFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiTableFlags_None},
+			    {"Resizable", ImGuiTableFlags_Resizable},
+			    {"Reorderable", ImGuiTableFlags_Reorderable},
+			    {"Hideable", ImGuiTableFlags_Hideable},
+			    {"Sortable", ImGuiTableFlags_Sortable},
+			    {"NoSavedSettings", ImGuiTableFlags_NoSavedSettings},
+			    {"ContextMenuInBody", ImGuiTableFlags_ContextMenuInBody},
+			    {"RowBg", ImGuiTableFlags_RowBg},
+			    {"BordersInnerH", ImGuiTableFlags_BordersInnerH},
+			    {"BordersOuterH", ImGuiTableFlags_BordersOuterH},
+			    {"BordersInnerV", ImGuiTableFlags_BordersInnerV},
+			    {"BordersOuterV", ImGuiTableFlags_BordersOuterV},
+			    {"BordersH", ImGuiTableFlags_BordersH},
+			    {"BordersV", ImGuiTableFlags_BordersV},
+			    {"BordersInner", ImGuiTableFlags_BordersInner},
+			    {"BordersOuter", ImGuiTableFlags_BordersOuter},
+			    {"Borders", ImGuiTableFlags_Borders},
+			    {"NoBordersInBody", ImGuiTableFlags_NoBordersInBody},
+			    {"NoBordersInBodyUntilResize", ImGuiTableFlags_NoBordersInBodyUntilResize},
+			    {"SizingFixedFit", ImGuiTableFlags_SizingFixedFit},
+			    {"SizingFixedSame", ImGuiTableFlags_SizingFixedSame},
+			    {"SizingStretchProp", ImGuiTableFlags_SizingStretchProp},
+			    {"SizingStretchSame", ImGuiTableFlags_SizingStretchSame},
+			    {"NoHostExtendX", ImGuiTableFlags_NoHostExtendX},
+			    {"NoHostExtendY", ImGuiTableFlags_NoHostExtendY},
+			    {"NoKeepColumnsVisible", ImGuiTableFlags_NoKeepColumnsVisible},
+			    {"PreciseWidths", ImGuiTableFlags_PreciseWidths},
+			    {"NoClip", ImGuiTableFlags_NoClip},
+			    {"PadOuterX", ImGuiTableFlags_PadOuterX},
+			    {"NoPadOuterX", ImGuiTableFlags_NoPadOuterX},
+			    {"NoPadInnerX", ImGuiTableFlags_NoPadInnerX},
+			    {"ScrollX", ImGuiTableFlags_ScrollX},
+			    {"ScrollY", ImGuiTableFlags_ScrollY},
+			    {"SortMulti", ImGuiTableFlags_SortMulti},
+			    {"SortTristate", ImGuiTableFlags_SortTristate},
+			    {"HighlightHoveredColumn", ImGuiTableFlags_HighlightHoveredColumn},
+			    {"SizingMask_", ImGuiTableFlags_SizingMask_},
+			});
+			RegisterEnum(state, "ImGuiTableFlags", tableFlags.data(), tableFlags.size());
+
+			static constexpr auto tableRowFlags = std::to_array<EnumEntry>({
+			    {"None", ImGuiTableRowFlags_None},
+			    {"Headers", ImGuiTableRowFlags_Headers},
+			});
+			RegisterEnum(state, "ImGuiTableRowFlags", tableRowFlags.data(), tableRowFlags.size());
+
+			static constexpr auto styleVar = std::to_array<EnumEntry>({
+			    {"Alpha", ImGuiStyleVar_Alpha},
+			    {"DisabledAlpha", ImGuiStyleVar_DisabledAlpha},
+			    {"WindowPadding", ImGuiStyleVar_WindowPadding},
+			    {"WindowRounding", ImGuiStyleVar_WindowRounding},
+			    {"WindowBorderSize", ImGuiStyleVar_WindowBorderSize},
+			    {"WindowMinSize", ImGuiStyleVar_WindowMinSize},
+			    {"WindowTitleAlign", ImGuiStyleVar_WindowTitleAlign},
+			    {"ChildRounding", ImGuiStyleVar_ChildRounding},
+			    {"ChildBorderSize", ImGuiStyleVar_ChildBorderSize},
+			    {"PopupRounding", ImGuiStyleVar_PopupRounding},
+			    {"PopupBorderSize", ImGuiStyleVar_PopupBorderSize},
+			    {"FramePadding", ImGuiStyleVar_FramePadding},
+			    {"FrameRounding", ImGuiStyleVar_FrameRounding},
+			    {"FrameBorderSize", ImGuiStyleVar_FrameBorderSize},
+			    {"ItemSpacing", ImGuiStyleVar_ItemSpacing},
+			    {"ItemInnerSpacing", ImGuiStyleVar_ItemInnerSpacing},
+			    {"IndentSpacing", ImGuiStyleVar_IndentSpacing},
+			    {"CellPadding", ImGuiStyleVar_CellPadding},
+			    {"ScrollbarSize", ImGuiStyleVar_ScrollbarSize},
+			    {"ScrollbarRounding", ImGuiStyleVar_ScrollbarRounding},
+			    {"GrabMinSize", ImGuiStyleVar_GrabMinSize},
+			    {"GrabRounding", ImGuiStyleVar_GrabRounding},
+			    {"ImageBorderSize", ImGuiStyleVar_ImageBorderSize},
+			    {"TabRounding", ImGuiStyleVar_TabRounding},
+			    {"TabBorderSize", ImGuiStyleVar_TabBorderSize},
+			    {"TabBarBorderSize", ImGuiStyleVar_TabBarBorderSize},
+			    {"TabBarOverlineSize", ImGuiStyleVar_TabBarOverlineSize},
+			    {"TableAngledHeadersAngle", ImGuiStyleVar_TableAngledHeadersAngle},
+			    {"TableAngledHeadersTextAlign", ImGuiStyleVar_TableAngledHeadersTextAlign},
+			    {"TreeLinesSize", ImGuiStyleVar_TreeLinesSize},
+			    {"TreeLinesRounding", ImGuiStyleVar_TreeLinesRounding},
+			    {"ButtonTextAlign", ImGuiStyleVar_ButtonTextAlign},
+			    {"SelectableTextAlign", ImGuiStyleVar_SelectableTextAlign},
+			    {"SeparatorTextBorderSize", ImGuiStyleVar_SeparatorTextBorderSize},
+			    {"SeparatorTextAlign", ImGuiStyleVar_SeparatorTextAlign},
+			    {"SeparatorTextPadding", ImGuiStyleVar_SeparatorTextPadding},
+			    {"COUNT", ImGuiStyleVar_COUNT},
+			});
+			RegisterEnum(state, "ImGuiStyleVar", styleVar.data(), styleVar.size());
+
+			static constexpr auto tabItem = std::to_array<EnumEntry>({
+			    {"None", ImGuiTabItemFlags_None},
+			    {"UnsavedDocument", ImGuiTabItemFlags_UnsavedDocument},
+			    {"SetSelected", ImGuiTabItemFlags_SetSelected},
+			    {"NoCloseWithMiddleMouseButton", ImGuiTabItemFlags_NoCloseWithMiddleMouseButton},
+			    {"NoPushId", ImGuiTabItemFlags_NoPushId},
+			    {"NoTooltip", ImGuiTabItemFlags_NoTooltip},
+			    {"NoReorder", ImGuiTabItemFlags_NoReorder},
+			    {"Leading", ImGuiTabItemFlags_Leading},
+			    {"Trailing", ImGuiTabItemFlags_Trailing},
+			    {"NoAssumedClosure", ImGuiTabItemFlags_NoAssumedClosure},
+			});
+			RegisterEnum(state, "ImGuiTabItemFlags", tabItem.data(), tabItem.size());
 		}
 	};
 
